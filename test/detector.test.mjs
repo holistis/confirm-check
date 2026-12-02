@@ -363,3 +363,15 @@ test('planted omission: before the js RENDER_PATTERNS entry and pickLanguage map
   const r = analyzeFile(PLAIN_JS_SHAPE, 'js')
   assert.notEqual(r.candidates.length, 0, 'a .js file must be classified into a language, not silently skipped')
 })
+
+// SANITIZE_PATTERN was widened with strip_control, remove_control and scrub
+// names. The standalone rule must accept them as a sanitize step, and must
+// still flag the same line when the call is removed.
+test('findStandaloneRisks: strip_control / remove_control / scrub calls count as a sanitize step', () => {
+  for (const fn of ['strip_control_chars', 'remove_control_characters', 'scrub_text']) {
+    const clean = `def confirm_ask(self, subject=None):\n    self.tool_output(${fn}(subject), bold=True)\n`
+    assert.equal(findStandaloneRisks(clean).length, 0, fn)
+    const raw = clean.replace(`${fn}(subject)`, 'subject')
+    assert.equal(findStandaloneRisks(raw).length, 1, `${fn} removed must be flagged`)
+  }
+})

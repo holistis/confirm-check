@@ -741,7 +741,8 @@ function processStatement(stmt, lineNo, state, lang, hits) {
     const names = [...new Set(occs.map((t) => t.name))]
     let offset = 0
     for (let k = 0; k < at; k++) if (stmt.charCodeAt(k) === 10) offset++
-    const shown = offset === 0 ? stmt.replace(/\s+/g, ' ').trim() : stmt.split('\n')[offset].trim()
+    const physical = stmt.split('\n')
+    const shown = physical.length === 1 ? stmt.trim() : offset === 0 ? stmt.replace(/\s+/g, ' ').trim() : physical[offset].trim()
     hits.push({ line: lineNo + offset, text: shown.length > 160 ? shown.slice(0, 157) + '...' : shown, names })
     return // reported at the first sink; the value is not followed any further
   }
