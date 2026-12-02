@@ -7,7 +7,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import { execFileSync } from 'node:child_process'
-import { findParamSinks, isConfirmFnName, isParamName, isSanitizerName, maskStrings } from '../src/param-sinks.mjs'
+import { findParamSinks, findParamSinksDetailed, isConfirmFnName, isParamName, isSanitizerName, maskStrings } from '../src/param-sinks.mjs'
 import { analyzeFile } from '../src/detector.mjs'
 import { scanRepo } from '../src/scan.mjs'
 
@@ -176,10 +176,19 @@ def confirm_call(args):
 })
 
 test('python: format, percent and concatenation are templates too', () => {
-  assert.deepEqual(hitLines('def confirm_a(args):\n    s = "{}".format(args)\n', 'python'), [2])
-  assert.deepEqual(hitLines('def confirm_a(args):\n    s = "%s" % args\n', 'python'), [2])
-  assert.deepEqual(hitLines('def confirm_a(args):\n    s = "a " + args\n', 'python'), [2])
-  assert.deepEqual(hitLines('def confirm_a(args):\n    s = args\n', 'python'), [], 'a plain alias is not a sink')
+  assert.deepEqual(hitLines('def confirm_a(args):\n    s = "{}".format(args)\n    print(s)\n', 'python'), [2])
+  assert.deepEqual(hitLines('def confirm_a(args):\n    s = "%s" % args\n    print(s)\n', 'python'), [2])
+  assert.deepEqual(hitLines('def confirm_a(args):\n    s = "a " + args\n    print(s)\n', 'python'), [2])
+  assert.deepEqual(hitLines('def confirm_a(args):\n    print("{}".format(args))\n', 'python'), [2])
+  assert.deepEqual(hitLines('def confirm_a(args):\n    s = args\n    print(s)\n', 'python'), [3], 'a plain alias is followed to the print')
+  assert.deepEqual(hitLines('def confirm_a(args):\n    s = args\n', 'python'), [], 'a plain alias that is never shown is not a sink')
+})
+
+test('python: a built string that is never shown is not reported, and is counted', () => {
+  const content = 'def confirm_a(args):\n    s = "{}".format(args)\n    return len(s)\n'
+  const r = findParamSinksDetailed(content, 'python')
+  assert.deepEqual(r.hits, [])
+  assert.equal(r.ignored.unshown, 1)
 })
 
 test('python: a multi-line print reports the line of the call and a generator expression is flagged', () => {

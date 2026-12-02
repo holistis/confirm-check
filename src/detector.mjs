@@ -1,4 +1,4 @@
-import { findParamSinks } from './param-sinks.mjs'
+import { findParamSinksDetailed } from './param-sinks.mjs'
 
 // detector.mjs -- core detection logic for confirm-check.
 //
@@ -270,17 +270,18 @@ export function findStandaloneRisks(content, lang) {
 }
 
 /** One file -> {candidates: [{line, expr, status}], asymmetry: bool,
- * standaloneRisks: [{line, text}], paramSinks: [{line, text, names}]}.
+ * standaloneRisks: [{line, text}], paramSinks: [{line, text, names}],
+ * paramIgnored: {diagnostic, rules, unshown}}.
  * paramSinks is the LLM-controlled tier (tool parameters shown to a human).
  * standaloneRisks is the developer-controlled tier (tool name, description or
  * other text-like variables). A line reported as a param-sink is not repeated
  * in standaloneRisks. */
 export function analyzeFile(content, ext) {
   const lang = pickLanguage(ext)
-  const paramSinks = findParamSinks(content, lang)
+  const { hits: paramSinks, ignored: paramIgnored } = findParamSinksDetailed(content, lang)
   const paramLines = new Set(paramSinks.map((r) => r.line))
   const standaloneRisks = findStandaloneRisks(content, lang).filter((r) => !paramLines.has(r.line))
-  if (!lang) return { candidates: [], asymmetry: false, standaloneRisks, paramSinks }
+  if (!lang) return { candidates: [], asymmetry: false, standaloneRisks, paramSinks, paramIgnored }
   const lines = content.split('\n')
   const candidates = []
   if (lang === 'rust') {
@@ -308,7 +309,7 @@ export function analyzeFile(content, ext) {
   }
   const hasSanitized = candidates.some((k) => k.status === 'sanitized')
   const hasUnsanitized = candidates.some((k) => k.status === 'unsanitized')
-  return { candidates, asymmetry: hasSanitized && hasUnsanitized, standaloneRisks, paramSinks }
+  return { candidates, asymmetry: hasSanitized && hasUnsanitized, standaloneRisks, paramSinks, paramIgnored }
 }
 
 /** files: [{path, content, ext}] from ONE directory (no subdirs) ->
