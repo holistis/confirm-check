@@ -10,7 +10,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import { execFileSync } from 'node:child_process'
-import { findParamSinksDetailed, isRuleName } from '../src/param-sinks.mjs'
+import { findParamSinksDetailed, isConfirmFnName, isRuleName } from '../src/param-sinks.mjs'
 import { isTestPath, scanRepo } from '../src/scan.mjs'
 import { analyzeFile } from '../src/detector.mjs'
 
@@ -334,6 +334,16 @@ test('kind 4: a call with "output" in its name is not a print, tool_output is', 
   assert.deepEqual(hitLines(js.replace('createHookOutput', 'console.log'), 'js'), [2])
   const py = lines('def confirm_ask(self, tool_params):', '    self.tool_output(tool_params)')
   assert.deepEqual(hitLines(py, 'python'), [2])
+})
+
+test('function names: a state word (approved, confirmed) is not a confirmation screen, approve and confirmation are', () => {
+  const f = (name) => lines(`fn ${name}(params: &Args) -> Response {`, '    Ok(Response { prompt: params.text })', '}')
+  assert.deepEqual(run(f('prepare_approved_plan'), 'rust').hits, [], 'zero measurement')
+  assert.deepEqual(hitLines(f('prepare_approval_plan'), 'rust'), [2], 'approval is a screen')
+  assert.deepEqual(hitLines(f('confirm_plan'), 'rust'), [2])
+  assert.equal(isConfirmFnName('confirmedCrash'), false)
+  assert.equal(isConfirmFnName('get_user_confirmation'), true)
+  assert.equal(isConfirmFnName('approveCall'), true)
 })
 
 test('strong sinks: a shorthand field is reported inside braces and on a line of its own', () => {

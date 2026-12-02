@@ -62,7 +62,8 @@ const FN_NAME_WORDS =
   /confirm|approv|proceed|elicit|displaytool|showtool|rendertool|toolinfo|toolcalldisplay|askuser|askhuman|askpermission|askconfirm|askapproval|requestpermission|permissionprompt|permissiondialog|permissionrequest|prompt(?:user|human|confirm|approval|permission|yesno|for)|(?:user|human)prompt/
 
 export function isConfirmFnName(name) {
-  const n = name.replace(/_/g, '').toLowerCase()
+  // "approved" and "confirmed" name a state (prepare_approved_plan, confirmedCrash), not a confirmation screen
+  const n = name.replace(/_/g, '').toLowerCase().replace(/approved|confirmed/g, '')
   return n === 'prompt' || FN_NAME_WORDS.test(n)
 }
 
