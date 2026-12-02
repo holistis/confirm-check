@@ -84,9 +84,14 @@ function main() {
     console.error(`Error: ${err.message}`)
     process.exit(EXIT_SCAN_ERROR)
   }
-  const { withinFile, crossLayer, standalone, paramSinks, filesScanned, skippedFiles } = result
+  const { withinFile, crossLayer, standalone, paramSinks, paramIgnored, testFilesSkipped, filesScanned, skippedFiles } = result
 
-  console.log(`Scanned ${filesScanned} file(s) in ${repoPath}.\n`)
+  console.log(`Scanned ${filesScanned} file(s) in ${repoPath}.`)
+  // What the parameter rule left out on purpose is counted, so a clean or a short report is not read as "nothing was there".
+  console.log(
+    `Left out on purpose: ${paramIgnored.diagnostic} log or stderr diagnostic call(s), ${paramIgnored.rules} permission rule list(s), ` +
+      `${paramIgnored.unshown} built string(s) that are never shown, ${testFilesSkipped} test or fixture file(s).\n`
+  )
   if (skippedFiles > 0) {
     console.log(
       `Skipped ${skippedFiles} file(s)/director${skippedFiles === 1 ? 'y' : 'ies'} due to read errors` +
