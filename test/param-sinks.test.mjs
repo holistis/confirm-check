@@ -21,7 +21,7 @@ const PY_RAW = String.raw`
 class ApprovalPanel:
     def confirm_tool_call(self, tool_name, tool_params):
         for key, value in tool_params.items():
-            print(f"  {key}: {value}")
+            print(f"  {key} = {value}")
         return input("ok? ")
 `
 
@@ -38,7 +38,7 @@ test('python: a loop over the parameters printed raw in a confirm function is fl
   assert.equal(hits.length, 1)
   assert.equal(hits[0].line, 5)
   assert.deepEqual(hits[0].names.sort(), ['key', 'value'])
-  assert.match(hits[0].text, /print\(f"  \{key\}: \{value\}"\)/)
+  assert.match(hits[0].text, /print\(f"  \{key\} = \{value\}"\)/)
 })
 
 test('python: the same code with a sanitize call on key and value is not flagged', () => {
@@ -70,7 +70,7 @@ test('python: rich markup template built with list.append is flagged, and clean 
 def display_tool_info(tool_name, tool_params):
     rows = []
     for k, v in tool_params.items():
-        rows.append(f"[cyan]{k}:[/cyan] {v}")
+        rows.append(f"[bold]{k}[/bold] = {v}")
     console.print(Panel("\n".join(rows)))
 `
   assert.deepEqual(hitLines(raw, 'python'), [5])
@@ -80,7 +80,7 @@ def display_tool_info(tool_name, tool_params):
     for k, v in tool_params.items():
         key = escape(remove_control_chars(k))
         val = escape(remove_control_chars(v))
-        rows.append(f"[cyan]{key}:[/cyan] {val}")
+        rows.append(f"[bold]{key}[/bold] = {val}")
     console.print(Panel("\n".join(rows)))
 `
   assert.deepEqual(findParamSinks(clean, 'python'), [])
