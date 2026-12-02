@@ -858,6 +858,7 @@ function destinationOf(ctx, o, templ0, ownerUse) {
   if (ctx.flag[o.idx] === 2) return { kind: 'jsx', at: o.idx, templ: true }
   let templ = templ0
   let key = false
+  let otherField = false
   for (const lv of enclosers(ctx.text, o.idx, o.end, ctx.byOpen)) {
     if (lv.type === 'call') {
       const cls = classifyCall(lv.t, ctx.ui, ctx.headerTok)
@@ -878,9 +879,11 @@ function destinationOf(ctx, o, templ0, ownerUse) {
       // the last word names the thing: approvalText is text, promptId is an id
       if (RULE_WORDS.has(w[w.length - 1])) return { kind: 'rule', templ }
       if (DISPLAY_WORDS.has(w[w.length - 1])) key = true
+      else otherField = true
     }
   }
   if (key) return { kind: 'key', at: o.idx, templ }
+  if (otherField) return { kind: 'unknown', templ } // a field that is not a display: not the returned text itself
   if (ctx.isReturn) return templ || ownerUse ? { kind: 'return', at: o.idx, templ } : { kind: 'none', templ }
   if (ctx.asg && !ctx.asg.subscript && o.idx >= ctx.asg.rhsStart) {
     const owner = ctx.asg.names[0]
@@ -889,6 +892,15 @@ function destinationOf(ctx, o, templ0, ownerUse) {
     return { kind: 'pending', owner, at: o.idx, templ }
   }
   return { kind: 'unknown', templ }
+}
+
+// Where the statement itself starts after a one-line "if (x)", "else" or
+// "while (x)" in front of it. 0 when there is none.
+function controlPrefixEnd(text) {
+  const m = /^\s*(?:\}\s*)?(?:else\s+)?(?:(?:if|while|for)\s*\()?/.exec(text)
+  if (!m || m[0].trim() === '' || m[0].trim() === '}') return 0
+  if (m[0].endsWith('(')) return matchParen(text, m[0].length - 1) + 1
+  return m[0].length // a bare "else"
 }
 
 // A condition such as if (x) or while (x) is tested, not shown.
@@ -937,6 +949,8 @@ function resolvePending(S, toks, ctx, sanRanges, covered) {
         break
       }
       if (inRanges(t.idx, covered)) continue // only measured (len, hash), not shown
+      const chain = memberChain(ctx.text, t.end)
+      if (chain.steps > 0 && COUNT_MEMBERS.has(chain.last)) continue // lines.length: a number
       const d = destinationOf(ctx, t, true, true)
       if (STRONG.has(d.kind)) {
         p.confirmed = true
@@ -956,10 +970,12 @@ function processStatement(stmt, lineNo, S) {
   const consumed = applyBindings(text, toks, covered, state, lang)
   for (const r of conditionRanges(text, lang)) consumed.push(r)
   const sanRanges = coveredRanges(text, toks, true, S.helpers)
-  const asg = /^\s*(?:async\s+)?for\b/.test(text) ? null : parseAssignment(text)
+  const cp = controlPrefixEnd(text)
+  const asg0 = /^\s*(?:async\s+)?for\b/.test(text) ? null : parseAssignment(text.slice(cp))
+  const asg = asg0 ? { ...asg0, rhsStart: asg0.rhsStart + cp } : null // "if (x) html += ..." is an assignment
   const trimmed = text.trim()
   const isReturn =
-    /^(?:return|yield)\b/.test(trimmed) ||
+    /^(?:return|yield)\b/.test(text.slice(cp).trim()) ||
     (lang === 'rust' && !asg && !/[;{},]$/.test(trimmed) && !/^[.}]/.test(trimmed) && !/^(?:let|for|if|while|match|else|use|fn|pub|impl|struct|enum|mod|const|static)\b/.test(trimmed))
   const byOpen = new Map()
   for (const t of toks) if (t.callOpen >= 0) byOpen.set(t.callOpen, t)
