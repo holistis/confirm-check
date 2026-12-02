@@ -218,6 +218,43 @@ def confirm_call(params):
   assert.deepEqual(findParamSinks(content, 'python'), [])
 })
 
+test('python: a template built into a variable is final unless that variable is sanitized before it is shown', () => {
+  const built = String.raw`
+async def request_approval(tool_name, args):
+    preview = f"{tool_name}({str(args)[:120]})"
+    print(preview)
+`
+  assert.deepEqual(hitLines(built, 'python'), [3], 'the build line is reported')
+  const later = built.replace('    print(preview)', '    safe = escape_control_chars(preview)\n    print(safe)')
+  assert.deepEqual(findParamSinks(later, 'python'), [], 'sanitized after the build and before the print')
+  const other = built.replace('    print(preview)', '    safe = escape_control_chars(tool_name)\n    print(preview)')
+  assert.deepEqual(hitLines(other, 'python'), [3], 'sanitizing a different variable does not cancel the hit')
+})
+
+test('python: rows collected with append are cleared by one sanitize call over the joined text', () => {
+  const rows = String.raw`
+def display_tool_info(tool_params):
+    rows = []
+    for k, v in tool_params.items():
+        rows.append(f"{k}: {v}")
+    print("\n".join(rows))
+`
+  assert.deepEqual(hitLines(rows, 'python'), [5])
+  const joined = rows.replace(String.raw`    print("\n".join(rows))`, String.raw`    print(strip_ansi("\n".join(rows)))`)
+  assert.deepEqual(findParamSinks(joined, 'python'), [])
+})
+
+test('python: a hash or digest of the parameters is not shown', () => {
+  const content = String.raw`
+def _approval_key(tool_name, args):
+    content = str(sorted(args.items()))
+    digest = hashlib.sha256(content.encode()).hexdigest()[:32]
+    return f"{tool_name}:{digest}"
+`
+  assert.deepEqual(findParamSinks(content, 'python'), [])
+  assert.deepEqual(hitLines(content.replace('hashlib.sha256(content.encode()).hexdigest()[:32]', 'content[:32]'), 'python'), [5])
+})
+
 // ---------------------------------------------------------------- JavaScript and TypeScript
 
 test('js: a template literal over Object.entries in a confirm function is flagged, and clean with stripAnsi', () => {

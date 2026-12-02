@@ -82,6 +82,8 @@ export function isSanitizerName(last, full) {
 
 // Calls that only measure a value; the value itself is not shown.
 const NEUTRAL_CALLS = new Set(['len', 'bool', 'isinstance', 'callable'])
+// A hash or digest of the parameters (an approval cache key) is not shown.
+const HASH_CALL = /^(?:\w*hash\w*|sha\d*|md5|blake2\w*|crc32|digest|hexdigest|uuid\w*)$/i
 const NEUTRAL_AFTER = /^\s*\.\s*(?:len|length|size|count)\b/
 // A value used as a condition ("params && ...", "x if params else y") is
 // tested, not shown.
@@ -534,12 +536,12 @@ function receiverStart(text, end) {
   }
 }
 
-function coveredRanges(text, toks) {
+function coveredRanges(text, toks, onlySanitizers = false) {
   const ranges = []
   for (const t of toks) {
     if (t.callOpen < 0 || t.next === '!') continue
     const san = isSanitizerName(t.name, t.chain)
-    const neutral = !t.afterDot && NEUTRAL_CALLS.has(t.name)
+    const neutral = !onlySanitizers && ((!t.afterDot && NEUTRAL_CALLS.has(t.name)) || HASH_CALL.test(t.name))
     if (!san && !neutral) continue
     ranges.push([t.callOpen + 1, matchParen(text, t.callOpen)])
     // method style: value.strip_ansi() covers the receiver
@@ -692,6 +694,7 @@ function isCallSink(t) {
 // that spans several lines.
 function findSink(text, flag, occs, toks) {
   let best = -1
+  let viaOutput = false
   const note = (idx) => {
     if (best < 0 || idx < best) best = idx
   }
@@ -699,13 +702,16 @@ function findSink(text, flag, occs, toks) {
   for (const t of toks) {
     if (!isCallSink(t)) continue
     const end = matchParen(text, t.callOpen)
-    if (occs.some((o) => o.idx > t.callOpen && o.idx < end)) note(t.idx)
+    if (occs.some((o) => o.idx > t.callOpen && o.idx < end)) {
+      note(t.idx)
+      viaOutput = true
+    }
   }
   const pct = /["']\s*%\s*[(\w]/.exec(text) // "..." % (a, b)
   if (pct && occs.some((o) => o.idx > pct.index)) note(pct.index)
   const cat = /["'`]\s*\+(?!=)|\+\s*[A-Za-z]{0,2}["'`]/.exec(text) // "..." + value
   if (cat) note(cat.index)
-  return best
+  return { at: best, viaOutput }
 }
 
 function isNonRenderStatement(text, toks) {
@@ -721,12 +727,23 @@ function isNonRenderStatement(text, toks) {
 
 const CONTAINER_ADD = new Set(['append', 'extend', 'add', 'push', 'push_str', 'insert', 'write_str', 'WriteString', 'Append'])
 
-function processStatement(stmt, lineNo, state, lang, hits) {
+// `pending` holds hits where the value was only built into a variable or a list
+// (name = f"...{v}", rows.append(f"...{v}")). They become final unless the
+// variable later goes through a sanitize call in the same function.
+function processStatement(stmt, lineNo, state, lang, hits, pending) {
   const { text, flag } = maskStrings(stmt, lang)
   const toks = tokenize(text)
   if (!toks.length) return
   const covered = coveredRanges(text, toks)
   const consumed = applyBindings(text, toks, covered, state, lang)
+  // a variable that goes through a sanitize call here no longer needs a pending hit
+  const sanRanges = coveredRanges(text, toks, true)
+  if (pending.length && sanRanges.length) {
+    for (const t of toks) {
+      if (t.callOpen >= 0 || !inRanges(t.idx, sanRanges)) continue
+      for (const p of pending) if (p.owner === t.name) p.cancelled = true
+    }
+  }
   if (isNonRenderStatement(text, toks)) return
   // a loop header such as Go's "for k, v := range x" is a binding, not an assignment
   const asg = /^\s*(?:async\s+)?for\b/.test(text) ? null : parseAssignment(text)
@@ -736,14 +753,17 @@ function processStatement(stmt, lineNo, state, lang, hits) {
     if (asg && !asg.augmented && !asg.subscript) for (const n of asg.names) state.set(n, false)
     return
   }
-  const at = findSink(text, flag, occs, toks)
+  const { at, viaOutput } = findSink(text, flag, occs, toks)
   if (at >= 0) {
     const names = [...new Set(occs.map((t) => t.name))]
     let offset = 0
     for (let k = 0; k < at; k++) if (stmt.charCodeAt(k) === 10) offset++
     const physical = stmt.split('\n')
     const shown = physical.length === 1 ? stmt.trim() : offset === 0 ? stmt.replace(/\s+/g, ' ').trim() : physical[offset].trim()
-    hits.push({ line: lineNo + offset, text: shown.length > 160 ? shown.slice(0, 157) + '...' : shown, names })
+    const hit = { line: lineNo + offset, text: shown.length > 160 ? shown.slice(0, 157) + '...' : shown, names }
+    const owner = viaOutput ? null : asg && !asg.subscript ? asg.names[0] : containerOwner(toks, text, occs)
+    if (owner) pending.push({ hit, owner, cancelled: false })
+    else hits.push(hit)
     return // reported at the first sink; the value is not followed any further
   }
   if (asg) {
@@ -751,12 +771,19 @@ function processStatement(stmt, lineNo, state, lang, hits) {
     return
   }
   // list.append(tainted) and similar: the container now holds tainted data
+  const owner = containerOwner(toks, text, occs)
+  if (owner) state.set(owner, true)
+}
+
+// The list or buffer that a tainted value is added to: rows.append(x), b.WriteString(x).
+function containerOwner(toks, text, occs) {
   for (const t of toks) {
     if (t.callOpen >= 0 && t.afterDot && t.prevTok && CONTAINER_ADD.has(t.name)) {
       const end = matchParen(text, t.callOpen)
-      if (occs.some((o) => o.idx > t.callOpen && o.idx < end)) state.set(t.prevTok.name, true)
+      if (occs.some((o) => o.idx > t.callOpen && o.idx < end)) return t.prevTok.name
     }
   }
+  return null
 }
 
 // ---------- functions and scopes ----------
@@ -830,6 +857,7 @@ function headerName(line, lines, i, lang) {
 // Walks one function body. Returns the index of the last line it covered.
 function scanScope(lines, h, lang, hits, budget) {
   const state = new Map()
+  const pending = []
   const indent0 = indentOf(lines[h])
   let i = h
   let first = true
@@ -847,9 +875,10 @@ function scanScope(lines, h, lang, hits, budget) {
     }
     const { text, endIdx } = joinStatement(lines, i, lang)
     budget.left--
-    if (text) processStatement(text, i + 1, state, lang, hits)
+    if (text) processStatement(text, i + 1, state, lang, hits, pending)
     i = endIdx + 1
   }
+  for (const p of pending) if (!p.cancelled) hits.push(p.hit)
   return i - 1
 }
 
