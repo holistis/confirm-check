@@ -1,3 +1,5 @@
+import { findParamSinks } from './param-sinks.mjs'
+
 // detector.mjs -- core detection logic for confirm-check.
 //
 // Finds the ASYMMETRY behind the "terminal confirmation spoofing" bug class
@@ -18,7 +20,7 @@
 // #17389, ManusClaw #2, nebula-tools #2, polyclaw #15), no single
 // hand-enumerated character list would have covered all of them. Checking
 // only "was a sanitize-like function called at all" avoids that trap.
-export const SANITIZE_PATTERN = /\b(saniti[sz]\w*|strip_?ansi\w*|escape_?command\w*|strip_bash_lc\w*)\s*\(/i
+export const SANITIZE_PATTERN = /\b(saniti[sz]\w*|strip_?ansi\w*|escape_?command\w*|strip_bash_lc\w*|strip_?control\w*|remove_?control\w*|scrub\w*)\s*\(/i
 
 const GO_PATTERN = /\bfmt\.(?:Fprintf|Fprintln|Fprint|Printf|Println|Print)\s*\(\s*(?:[\w.]+\s*,\s*)?(?:"[^"]*"\s*,?\s*)?([^)]*)\)/g
 
@@ -268,11 +270,17 @@ export function findStandaloneRisks(content, lang) {
 }
 
 /** One file -> {candidates: [{line, expr, status}], asymmetry: bool,
- * standaloneRisks: [{line, text}]}. */
+ * standaloneRisks: [{line, text}], paramSinks: [{line, text, names}]}.
+ * paramSinks is the LLM-controlled tier (tool parameters shown to a human).
+ * standaloneRisks is the developer-controlled tier (tool name, description or
+ * other text-like variables). A line reported as a param-sink is not repeated
+ * in standaloneRisks. */
 export function analyzeFile(content, ext) {
   const lang = pickLanguage(ext)
-  const standaloneRisks = findStandaloneRisks(content, lang)
-  if (!lang) return { candidates: [], asymmetry: false, standaloneRisks }
+  const paramSinks = findParamSinks(content, lang)
+  const paramLines = new Set(paramSinks.map((r) => r.line))
+  const standaloneRisks = findStandaloneRisks(content, lang).filter((r) => !paramLines.has(r.line))
+  if (!lang) return { candidates: [], asymmetry: false, standaloneRisks, paramSinks }
   const lines = content.split('\n')
   const candidates = []
   if (lang === 'rust') {
@@ -300,7 +308,7 @@ export function analyzeFile(content, ext) {
   }
   const hasSanitized = candidates.some((k) => k.status === 'sanitized')
   const hasUnsanitized = candidates.some((k) => k.status === 'unsanitized')
-  return { candidates, asymmetry: hasSanitized && hasUnsanitized, standaloneRisks }
+  return { candidates, asymmetry: hasSanitized && hasUnsanitized, standaloneRisks, paramSinks }
 }
 
 /** files: [{path, content, ext}] from ONE directory (no subdirs) ->

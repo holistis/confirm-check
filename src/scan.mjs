@@ -65,7 +65,10 @@ function groupBy(files, depthFn) {
 
 /** repoPath: string, extFilter?: Set<string> ->
  *  {withinFile: Map, crossLayer: [{name, hits}], standalone: Map,
- *   filesScanned: number, skippedFiles: number}
+ *   paramSinks: Map, filesScanned: number, skippedFiles: number}
+ *  standalone is the developer-controlled tier (names, descriptions, other
+ *  text-like variables); paramSinks is the LLM-controlled tier (tool
+ *  parameters shown to a human without a sanitize call).
  *  Throws if repoPath does not exist or is not a directory -- the caller
  *  (bin/confirm-check.mjs) must not let that collapse into the same "0
  *  files, no risk found" message a real clean scan produces: a mistyped
@@ -107,6 +110,7 @@ export function scanRepo(repoPath, extFilter = DEFAULT_EXT) {
   const withinFile = new Map()
   const crossLayer = []
   const standalone = new Map()
+  const paramSinks = new Map()
   const analyzedForStandalone = new Set()
   for (const { name, depthFn } of layers) {
     const hits = []
@@ -116,6 +120,7 @@ export function scanRepo(repoPath, extFilter = DEFAULT_EXT) {
       for (const r of perFile) {
         if (r.asymmetry) withinFile.set(r.path, r)
         if (r.standaloneRisks?.length) standalone.set(r.path, r.standaloneRisks)
+        if (r.paramSinks?.length) paramSinks.set(r.path, r.paramSinks)
         analyzedForStandalone.add(r.path)
       }
       for (const p of crossFileAsymmetry) {
@@ -127,12 +132,13 @@ export function scanRepo(repoPath, extFilter = DEFAULT_EXT) {
   }
 
   // A lone file in a directory (groupBy above skips groups of size 1)
-  // still deserves a standalone-risk check -- that rule needs no sibling.
+  // still deserves a standalone-risk check -- those rules need no sibling.
   for (const f of all) {
     if (analyzedForStandalone.has(f.path)) continue
-    const { standaloneRisks } = analyzeFile(f.content, f.ext)
+    const { standaloneRisks, paramSinks: sinks } = analyzeFile(f.content, f.ext)
     if (standaloneRisks.length) standalone.set(f.path, standaloneRisks)
+    if (sinks.length) paramSinks.set(f.path, sinks)
   }
 
-  return { withinFile, crossLayer, standalone, filesScanned: all.length, skippedFiles: stats.skipped }
+  return { withinFile, crossLayer, standalone, paramSinks, filesScanned: all.length, skippedFiles: stats.skipped }
 }

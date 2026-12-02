@@ -1,6 +1,6 @@
 {
   "name": "confirm-check",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Scans AI coding agent CLIs for terminal confirmation-prompt spoofing (ANSI/control-character asymmetry in human-approval renders).",
   "type": "module",
   "bin": {

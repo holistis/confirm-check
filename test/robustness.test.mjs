@@ -94,6 +94,7 @@ test('source: no exec/spawn/child_process/eval anywhere in src/ or bin/ -- the r
   const files = [
     new URL('../src/scan.mjs', import.meta.url),
     new URL('../src/detector.mjs', import.meta.url),
+    new URL('../src/param-sinks.mjs', import.meta.url),
     new URL('../bin/confirm-check.mjs', import.meta.url),
   ]
   for (const f of files) {
