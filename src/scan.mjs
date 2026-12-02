@@ -10,7 +10,19 @@ import path from 'node:path'
 import { analyzeDirectory, analyzeFile } from './detector.mjs'
 
 const IGNORE_DIRS = new Set(['node_modules', '.git', 'dist', 'build', 'vendor', 'lib', 'target', 'out', '.next'])
-const IGNORE_TEST_FILE = /[\\/](test|tests|__tests__)[\\/]|\.test\.|\.spec\./i
+// A path is a test or fixture path when one of its words says so. The path is
+// split into words at every character that is not a letter or a digit, so
+// "__tests__", "test-fixtures", "app-server-test-client", "foo.spec.ts",
+// "test_foo.py" and "mocks" all match, while "latest", "contest" and
+// "attestation" do not. Only the path INSIDE the scanned folder counts, so a
+// repo that sits under a folder called "test" is still scanned.
+const TEST_WORDS = new Set(['test', 'tests', 'spec', 'specs', 'fixture', 'fixtures', 'mock', 'mocks', 'testdata', 'e2e', 'testing', 'testutil', 'testutils'])
+export function isTestPath(relPath) {
+  for (const part of relPath.split(/[\\/]+/)) {
+    for (const w of part.toLowerCase().split(/[^a-z0-9]+/)) if (TEST_WORDS.has(w)) return true
+  }
+  return false
+}
 const IGNORE_FILENAME = /\.min\.(js|mjs)$|[.-]bundle\.(js|mjs)$/i
 export const DEFAULT_EXT = new Set(['tsx', 'jsx', 'rs', 'py', 'go', 'ts', 'js', 'mjs', 'cjs'])
 
@@ -20,7 +32,7 @@ function looksBundled(content) {
   return content.length / lines.length > 300
 }
 
-function* allFiles(dir, extFilter, stats) {
+function* allFiles(dir, extFilter, stats, root) {
   let entries
   try {
     entries = fs.readdirSync(dir, { withFileTypes: true })
@@ -45,12 +57,24 @@ function* allFiles(dir, extFilter, stats) {
     if (e.isSymbolicLink()) continue
     const full = path.join(dir, e.name)
     if (e.isDirectory()) {
-      yield* allFiles(full, extFilter, stats)
+      yield* allFiles(full, extFilter, stats, root)
     } else if (e.isFile()) {
       const ext = path.extname(e.name).slice(1).toLowerCase()
-      if (extFilter.has(ext) && !IGNORE_TEST_FILE.test(full) && !IGNORE_FILENAME.test(e.name)) yield { path: full, ext }
+      if (!extFilter.has(ext) || IGNORE_FILENAME.test(e.name)) continue
+      if (isTestPath(path.relative(root, full))) {
+        stats.testFiles++ // counted, not silently dropped
+        continue
+      }
+      yield { path: full, ext }
     }
   }
+}
+
+function addIgnored(total, one) {
+  if (!one) return
+  total.diagnostic += one.diagnostic
+  total.rules += one.rules
+  total.unshown += one.unshown
 }
 
 function groupBy(files, depthFn) {
@@ -85,9 +109,10 @@ export function scanRepo(repoPath, extFilter = DEFAULT_EXT) {
     throw new Error(`Path is not a directory: ${repoPath}`)
   }
 
-  const stats = { skipped: 0 }
+  const stats = { skipped: 0, testFiles: 0 }
+  const paramIgnored = { diagnostic: 0, rules: 0, unshown: 0 }
   const all = []
-  for (const f of allFiles(repoPath, extFilter, stats)) {
+  for (const f of allFiles(repoPath, extFilter, stats, repoPath)) {
     let content
     try {
       content = fs.readFileSync(f.path, 'utf8')
@@ -121,6 +146,7 @@ export function scanRepo(repoPath, extFilter = DEFAULT_EXT) {
         if (r.asymmetry) withinFile.set(r.path, r)
         if (r.standaloneRisks?.length) standalone.set(r.path, r.standaloneRisks)
         if (r.paramSinks?.length) paramSinks.set(r.path, r.paramSinks)
+        if (!analyzedForStandalone.has(r.path)) addIgnored(paramIgnored, r.paramIgnored) // a file is in several layers: count it once
         analyzedForStandalone.add(r.path)
       }
       for (const p of crossFileAsymmetry) {
@@ -135,10 +161,20 @@ export function scanRepo(repoPath, extFilter = DEFAULT_EXT) {
   // still deserves a standalone-risk check -- those rules need no sibling.
   for (const f of all) {
     if (analyzedForStandalone.has(f.path)) continue
-    const { standaloneRisks, paramSinks: sinks } = analyzeFile(f.content, f.ext)
+    const { standaloneRisks, paramSinks: sinks, paramIgnored: ign } = analyzeFile(f.content, f.ext)
     if (standaloneRisks.length) standalone.set(f.path, standaloneRisks)
     if (sinks.length) paramSinks.set(f.path, sinks)
+    addIgnored(paramIgnored, ign)
   }
 
-  return { withinFile, crossLayer, standalone, paramSinks, filesScanned: all.length, skippedFiles: stats.skipped }
+  return {
+    withinFile,
+    crossLayer,
+    standalone,
+    paramSinks,
+    paramIgnored,
+    filesScanned: all.length,
+    skippedFiles: stats.skipped,
+    testFilesSkipped: stats.testFiles,
+  }
 }

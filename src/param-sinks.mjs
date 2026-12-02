@@ -72,7 +72,10 @@ export function isConfirmFnName(name) {
 // Not counted on purpose: a bare strip() (whitespace only), re.escape
 // (regex escaping), unescape (the opposite), json.dumps / JSON.stringify /
 // repr (escape some control characters, not all of them).
-const SANITIZER_NAME = /saniti[sz]|strip_?ansi|strip_?control|strip_?vt|remove_?control|escape|scrub|strip_bash_lc/i
+// Escaping for another context (html, a URL) is counted too: it also removes
+// the control characters, and a value that is escaped for a web page is not
+// what the terminal shows.
+const SANITIZER_NAME = /saniti[sz]|strip_?ansi|strip_?control|strip_?vt|remove_?control|escape|scrub|strip_bash_lc|encode_?uri|url_?encode|url_?quote|quote_plus|percent_?encode|htmlspecialchars/i
 
 export function isSanitizerName(last, full) {
   if (/^un/i.test(last) && /escape/i.test(last)) return false
@@ -88,13 +91,13 @@ const NEUTRAL_AFTER = /^\s*\.\s*(?:len|length|size|count)\b/
 // A value used as a condition ("params && ...", "x if params else y") is
 // tested, not shown.
 const CONDITION_AFTER = /^\s*(?:&&|\?(?![?.])|===|!==|==|!=|\b(?:if|else|and|or|is|in)\b)/
-
-// A call that renders or formats text. Matched on the call name only.
-const SINK_CALL_NAME = /^_*(?:[fse]?print\w*|write\w*|echo\w*|queue|panic|errorf|format|\w*_(?:print|write|echo|output)\w*|\w*output\w*)$/i
-const CONSOLE_MEMBERS = new Set(['log', 'info', 'warn', 'error', 'debug'])
-const DEF_WORDS = new Set(['def', 'fn', 'function', 'func', 'class'])
-const LOG_ROOTS = new Set(['logger', 'logging', 'log', 'tracing', 'slog'])
+// Plain numbers: a counter or a size is not text from the model. A member
+// chain that ends in one of these members (args.items.length, x.has(y)) gives
+// a number or a boolean, not the value itself.
+const NUMERIC_NAMES = new Set(['n', 'i', 'j', 'idx', 'index', 'count', 'total', 'num', 'length', 'len', 'size', 'nth', 'pos', 'offset'])
+const COUNT_MEMBERS = new Set(['length', 'size', 'count', 'len', 'isEmpty', 'is_empty', 'has', 'includes', 'startsWith', 'endsWith', 'some', 'every', 'contains', 'exists'])
 const LOG_MACROS = new Set(['debug', 'info', 'warn', 'error', 'trace'])
+const DEF_WORDS = new Set(['def', 'fn', 'function', 'func', 'class'])
 const BIND_SKIP = new Set(['ref', 'mut', 'const', 'let', 'var', 'in', 'of', 'self', 'this', '_'])
 
 // ---------- masking ----------
@@ -116,13 +119,16 @@ class Masker {
     for (let i = 0; i < this.n; i++) this.out[i] = src.charCodeAt(i) === 10 ? '\n' : ' '
     this.flag = new Uint8Array(this.n)
     this.interp = 0
+    this.jsxChild = 0
     this.depth = 0
     this.open = false // a multi-line string was still open at the end
   }
 
+  // flag 1: inside an f-string, template literal or Rust "{name}".
+  // flag 2: inside a JSX child expression.
   reveal(i) {
     this.out[i] = this.s[i]
-    if (this.interp > 0) this.flag[i] = 1
+    if (this.interp > 0) this.flag[i] = this.jsxChild > 0 ? 2 : 1
   }
 
   // Scans code from i. In 'brace' mode it stops at the "}" that closes the
@@ -178,9 +184,11 @@ class Masker {
 
   // Scans an interpolation that starts at j (just after the opening brace).
   // Returns the index after the closing brace.
-  scanInterp(j) {
+  scanInterp(j, jsxChild = false) {
     this.interp++
+    if (jsxChild) this.jsxChild++
     const end = this.scanCode(j, 'brace')
+    if (jsxChild) this.jsxChild--
     this.interp--
     return end < this.n ? end + 1 : this.n
   }
@@ -422,7 +430,7 @@ class Masker {
         continue
       }
       if (c === '{') {
-        j = this.scanInterp(j + 1)
+        j = this.scanInterp(j + 1, true)
         continue
       }
       j++
@@ -438,7 +446,7 @@ export function maskStrings(src, lang) {
   if (m.jsx) {
     // a line that starts with "{" in a JSX file is usually a child expression
     const first = src.search(/\S/)
-    if (first >= 0 && src[first] === '{') start = m.scanInterp(first + 1)
+    if (first >= 0 && src[first] === '{') start = m.scanInterp(first + 1, true)
   }
   m.scanCode(start, 'top')
   return { text: m.out.join(''), flag: m.flag, open: m.open }
@@ -536,11 +544,13 @@ function receiverStart(text, end) {
   }
 }
 
-function coveredRanges(text, toks, onlySanitizers = false) {
+// `helpers`: names of functions in the same file that sanitize inside. A call
+// to one of them gives back sanitized text.
+function coveredRanges(text, toks, onlySanitizers = false, helpers = null) {
   const ranges = []
   for (const t of toks) {
     if (t.callOpen < 0 || t.next === '!') continue
-    const san = isSanitizerName(t.name, t.chain)
+    const san = isSanitizerName(t.name, t.chain) || (helpers !== null && helpers.has(t.name))
     const neutral = !onlySanitizers && ((!t.afterDot && NEUTRAL_CALLS.has(t.name)) || HASH_CALL.test(t.name))
     if (!san && !neutral) continue
     ranges.push([t.callOpen + 1, matchParen(text, t.callOpen)])
@@ -554,7 +564,37 @@ const inRanges = (idx, ranges) => ranges.some(([a, b]) => idx >= a && idx < b)
 
 // ---------- taint ----------
 
-const isTaintedName = (name, state) => (state.has(name) ? state.get(name) : isParamName(name))
+const isTaintedName = (name, state) => {
+  if (NUMERIC_NAMES.has(name.toLowerCase())) return false
+  return state.has(name) ? state.get(name) : isParamName(name)
+}
+
+// The member chain that starts at `from` (".a.b(c)[d]?.e"): where it ends,
+// the last member name and how many steps it has.
+function memberChain(text, from) {
+  let i = from
+  let last = ''
+  let steps = 0
+  while (i < text.length && steps < 40) {
+    while (i < text.length && isWs(text[i])) i++
+    if (text[i] === '[') {
+      const e = text.indexOf(']', i)
+      if (e < 0) break
+      i = e + 1
+    } else if (text[i] === '.' || (text[i] === '?' && text[i + 1] === '.')) {
+      i += text[i] === '?' ? 2 : 1
+      while (i < text.length && isWs(text[i])) i++
+      const m = /^[A-Za-z_$][\w$]*/.exec(text.slice(i, i + 80))
+      if (!m) break
+      last = m[0]
+      i += m[0].length
+      while (i < text.length && isWs(text[i])) i++
+      if (text[i] === '(') i = matchParen(text, i) + 1
+    } else break
+    steps++
+  }
+  return { end: i, last, steps }
+}
 
 function taintedOccurrences(text, toks, covered, state, from) {
   const out = []
@@ -563,9 +603,11 @@ function taintedOccurrences(text, toks, covered, state, from) {
     if (t.callOpen >= 0) continue // a function or method name, not data
     if (t.next === '=' && t.next2 !== '=' && t.next2 !== '>') continue // keyword argument or assignment target
     if (!isTaintedName(t.name, state)) continue
-    const after = text.slice(t.end, t.end + 24)
-    if (NEUTRAL_AFTER.test(after) || CONDITION_AFTER.test(after)) continue
+    if (NEUTRAL_AFTER.test(text.slice(t.end, t.end + 24))) continue
     if (inRanges(t.idx, covered)) continue
+    const chain = memberChain(text, t.end)
+    if (chain.steps > 0 && COUNT_MEMBERS.has(chain.last)) continue // a count or a boolean, not the text
+    if (CONDITION_AFTER.test(text.slice(chain.end, chain.end + 24))) continue // tested, not shown
     out.push(t)
   }
   return out
@@ -678,112 +720,298 @@ function assignTargets(lhs) {
   return [...t.matchAll(/[A-Za-z_$][\w$]*/g)].map((m) => m[0]).filter((x) => !BIND_SKIP.has(x))
 }
 
-// ---------- sinks ----------
+// ---------- sinks and destinations ----------
 
-function isCallSink(t) {
-  if (t.callOpen < 0) return false
-  if (DEF_WORDS.has(t.prevName)) return false // a definition, not a call
-  if (t.afterDot) {
-    if (t.prevTok && t.prevTok.name === 'console' && CONSOLE_MEMBERS.has(t.name)) return true
-  }
-  return SINK_CALL_NAME.test(t.name)
+// Where does a tainted value go? A value is only worth a report when a human
+// sees it, so the destination decides:
+//   output   print, echo, console.log, println!, write ...            strong
+//   display  a call named show/display/render/prompt/ask/... that is
+//            handed a built string                                     strong
+//   key      a display field of an object: title, prompt, message ... strong
+//   jsx      a JSX child                                               strong
+//   return   a built string that is returned                           strong
+//   pending  built into a variable or a list; strong only if that
+//            variable is shown later in the same function
+//   diag     a log call or a stderr diagnostic: not a prompt           ignored
+//   rule     a list of permission rules: matched, not displayed        ignored
+//   unknown  handed to something that is not recognized as a display   ignored
+// Ignored statements are counted, so a scan can say how many it left out.
+
+const CONTAINER_ADD = new Set(['append', 'extend', 'add', 'push', 'push_str', 'insert', 'write_str', 'WriteString', 'Append'])
+
+// Fields of a confirmation object that the user reads. "reason" and
+// "display" are left out on purpose: they often hold a code or an internal
+// name (exit_reason, display_name).
+const DISPLAY_WORDS = new Set([
+  'title', 'prompt', 'message', 'msg', 'description', 'desc', 'body', 'text', 'label', 'detail', 'details', 'header', 'heading',
+  'subtitle', 'summary', 'question', 'hint', 'preview', 'markdown', 'html', 'caption', 'warning', 'warnings', 'tooltip', 'headline',
+])
+const RULE_WORDS = new Set([
+  'rule', 'rules', 'scope', 'scopes', 'allow', 'allowed', 'deny', 'denied', 'allowlist', 'denylist', 'whitelist', 'blacklist',
+  'pattern', 'patterns', 'matcher', 'matchers', 'glob', 'globs', 'policy', 'policies', 'selector', 'selectors', 'grant', 'grants', 'acl',
+])
+const DISPLAY_CALL_WORDS = new Set([
+  'show', 'display', 'render', 'prompt', 'ask', 'alert', 'notify', 'dialog', 'toast', 'banner', 'say', 'input', 'confirm', 'approve', 'present',
+])
+const LOG_WORDS = new Set(['log', 'logger', 'logging', 'debug', 'trace', 'telemetry', 'syslog'])
+const OUTPUT_WORDS = new Set(['print', 'println', 'printf', 'eprint', 'eprintln', 'fprint', 'fprintf', 'fprintln', 'write', 'writeln', 'echo'])
+const OUTPUT_QUALIFIERS = new Set(['tool', 'console', 'terminal', 'screen', 'stdout', 'user', 'pretty', 'line', 'text'])
+const UI_FN_WORDS = new Set(['display', 'show', 'render', 'print', 'prompt', 'ask', 'elicit', 'draw', 'present', 'banner'])
+const STRONG = new Set(['output', 'display', 'key', 'jsx', 'return'])
+
+// "toolParams" -> ["tool", "params"], "write_stderr_line" -> ["write", "stderr", "line"]
+function wordsOf(name) {
+  return name
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean)
 }
 
-// Returns the text index of the earliest sign that a tainted value is shown,
-// or -1. The index is used to report the right physical line of a statement
-// that spans several lines.
-function findSink(text, flag, occs, toks) {
-  let best = -1
-  let viaOutput = false
-  const note = (idx) => {
-    if (best < 0 || idx < best) best = idx
+// permissionRules, allowedPatterns, scopes: lists that are matched, not shown.
+export function isRuleName(name) {
+  const w = wordsOf(name)
+  return w.length > 0 && RULE_WORDS.has(w[w.length - 1])
+}
+
+function isUiFnName(name) {
+  return wordsOf(name).some((w) => UI_FN_WORDS.has(w))
+}
+
+// diag, output, display, format, container or other.
+// Inside a function that is itself a display function (show, render, print,
+// prompt ...), a write to stderr is the prompt. Elsewhere it is a diagnostic.
+function classifyCall(t, ui, headerTok) {
+  if (t === headerTok || DEF_WORDS.has(t.prevName)) return 'other' // a function definition, not a call
+  const nameWords = wordsOf(t.name)
+  const recv = t.chain.length > t.name.length ? t.chain.slice(0, t.chain.length - t.name.length - 1) : ''
+  const recvWords = wordsOf(recv)
+  if (t.afterDot && CONTAINER_ADD.has(t.name)) return 'container'
+  if (t.prevTok && t.prevTok.name === 'console') {
+    if (t.name === 'log') return 'output'
+    if (t.name === 'debug' || t.name === 'trace') return 'diag'
+    if (t.name === 'error' || t.name === 'warn' || t.name === 'info') return ui ? 'output' : 'diag'
   }
-  for (const o of occs) if (flag[o.idx]) note(o.idx) // interpolated into an f-string, template or JSX child
-  for (const t of toks) {
-    if (!isCallSink(t)) continue
-    const end = matchParen(text, t.callOpen)
-    if (occs.some((o) => o.idx > t.callOpen && o.idx < end)) {
-      note(t.idx)
-      viaOutput = true
+  if (t.next === '!' && LOG_MACROS.has(t.name)) return 'diag'
+  if (nameWords.some((w) => LOG_WORDS.has(w)) || recvWords.some((w) => LOG_WORDS.has(w))) return 'diag'
+  if (nameWords.includes('stderr') || recvWords.includes('stderr')) return ui ? 'output' : 'diag'
+  if (/^_*(?:sprint\w*|format|errorf|format_args)$/i.test(t.name)) return 'format'
+  if (t.next === '!' && t.name === 'queue') return 'output'
+  if (nameWords.some((w) => OUTPUT_WORDS.has(w)) && !nameWords.includes('file')) return 'output'
+  // "output" alone is too common (createHookOutput); tool_output and console_output are prompts
+  if (nameWords.includes('output') && nameWords.some((w) => OUTPUT_QUALIFIERS.has(w))) return 'output'
+  if (nameWords.some((w) => DISPLAY_CALL_WORDS.has(w))) return 'display'
+  return 'other'
+}
+
+// The brackets that surround a position, innermost first: calls (with their
+// token), object literals (with the field name the position belongs to),
+// arrays and plain parentheses.
+function enclosers(text, idx, end, byOpen) {
+  const out = []
+  let depth = 0
+  let segStart = -1
+  for (let i = idx - 1; i >= 0 && out.length < 30; i--) {
+    const c = text[i]
+    if (c === ')' || c === ']' || c === '}') {
+      depth++
+    } else if (c === '(' || c === '[' || c === '{') {
+      if (depth > 0) {
+        depth--
+        continue
+      }
+      if (c === '(') {
+        const t = byOpen.get(i)
+        out.push(t ? { type: 'call', t } : { type: 'paren' })
+      } else if (c === '[') {
+        out.push({ type: 'arr' })
+      } else {
+        const start = segStart >= 0 ? segStart : i + 1
+        const seg = text.slice(start, idx)
+        const m = /^\s*([A-Za-z_$][\w$]*)\s*:(?!:)/.exec(seg)
+        let key = m ? m[1] : null
+        // shorthand field: { title, message }
+        if (!key && seg.trim() === '' && /^\s*[,}]/.test(text.slice(end, end + 8))) key = text.slice(idx, end)
+        out.push({ type: 'obj', key })
+      }
+      segStart = -1
+    } else if (c === ',' && depth === 0 && segStart < 0) {
+      segStart = i + 1
     }
   }
-  const pct = /["']\s*%\s*[(\w]/.exec(text) // "..." % (a, b)
-  if (pct && occs.some((o) => o.idx > pct.index)) note(pct.index)
-  const cat = /["'`]\s*\+(?!=)|\+\s*[A-Za-z]{0,2}["'`]/.exec(text) // "..." + value
-  if (cat) note(cat.index)
-  return { at: best, viaOutput }
+  // A property on a line of its own ("title: `...`,") has no "{" in this
+  // statement. Its field name stands at the start of the statement.
+  if (depth === 0) {
+    const seg = text.slice(segStart >= 0 ? segStart : 0, idx)
+    const m = /^\s*([A-Za-z_$][\w$]*)\s*:(?!:)/.exec(seg)
+    let key = m ? m[1] : null
+    if (!key && seg.trim() === '' && /^\s*[,}]/.test(text.slice(end, end + 8))) key = text.slice(idx, end)
+    if (key) out.push({ type: 'obj', key })
+  }
+  return out
+}
+
+// ctx: {text, flag, byOpen, ui, isReturn, asg}. `templ` says the value has
+// already been put into a string (f-string, template literal, concatenation).
+function destinationOf(ctx, o, templ0, ownerUse) {
+  if (ctx.flag[o.idx] === 2) return { kind: 'jsx', at: o.idx, templ: true }
+  let templ = templ0
+  let key = false
+  for (const lv of enclosers(ctx.text, o.idx, o.end, ctx.byOpen)) {
+    if (lv.type === 'call') {
+      const cls = classifyCall(lv.t, ctx.ui, ctx.headerTok)
+      if (cls === 'diag') return { kind: 'diag', templ }
+      if (cls === 'output') return { kind: 'output', at: lv.t.idx, templ }
+      if (cls === 'display') {
+        if (templ || ownerUse) return { kind: 'display', at: lv.t.idx, templ }
+        continue
+      }
+      if (cls === 'format') templ = true
+      else if (cls === 'container') {
+        const owner = lv.t.prevTok ? lv.t.prevTok.name : null
+        if (owner && isRuleName(owner)) return { kind: 'rule', templ }
+        return { kind: templ ? 'pending' : 'alias', owner, at: o.idx, templ }
+      }
+    } else if (lv.type === 'obj' && lv.key) {
+      const w = wordsOf(lv.key)
+      // the last word names the thing: approvalText is text, promptId is an id
+      if (RULE_WORDS.has(w[w.length - 1])) return { kind: 'rule', templ }
+      if (DISPLAY_WORDS.has(w[w.length - 1])) key = true
+    }
+  }
+  if (key) return { kind: 'key', at: o.idx, templ }
+  if (ctx.isReturn) return templ || ownerUse ? { kind: 'return', at: o.idx, templ } : { kind: 'none', templ }
+  if (ctx.asg && !ctx.asg.subscript && o.idx >= ctx.asg.rhsStart) {
+    const owner = ctx.asg.names[0]
+    if (!templ) return { kind: 'alias', names: ctx.asg.names, at: o.idx, templ }
+    if (isRuleName(owner)) return { kind: 'rule', templ }
+    return { kind: 'pending', owner, at: o.idx, templ }
+  }
+  return { kind: 'unknown', templ }
+}
+
+// A condition such as if (x) or while (x) is tested, not shown.
+function conditionRanges(text, lang) {
+  const out = []
+  const re = /\b(?:if|while|switch|elif)\b\s*\(/g
+  let m
+  while ((m = re.exec(text))) {
+    const open = m.index + m[0].length - 1
+    out.push([open, matchParen(text, open)])
+  }
+  if (lang === 'python') {
+    const py = /^\s*(?:elif|if|while)\b/.exec(text)
+    if (py) {
+      let depth = 0
+      for (let i = py[0].length; i < text.length; i++) {
+        const c = text[i]
+        if ('([{'.includes(c)) depth++
+        else if (')]}'.includes(c)) depth--
+        else if (c === ':' && depth === 0) {
+          out.push([py[0].length, i])
+          break
+        }
+      }
+    }
+  }
+  return out
 }
 
 function isNonRenderStatement(text, toks) {
   const t = text.trim()
   if (/^(?:raise|throw|assert)\b/.test(t)) return true
-  const first = toks[0]
-  if (!first || text.slice(0, first.idx).trim() !== '') return false
-  const root = first.chain.split('.')[0]
-  if (LOG_ROOTS.has(root) || (first.name === 'self' && toks[1] && LOG_ROOTS.has(toks[1].name))) return true
-  if (LOG_MACROS.has(first.name) && first.next === '!') return true
   return false
 }
 
-const CONTAINER_ADD = new Set(['append', 'extend', 'add', 'push', 'push_str', 'insert', 'write_str', 'WriteString', 'Append'])
+// What a later statement does with the variables that earlier statements
+// built a string into: show them (confirm the hit) or clean them (cancel it).
+function resolvePending(S, toks, ctx, sanRanges, covered) {
+  for (const p of S.pending) {
+    if (p.confirmed || p.cancelled) continue
+    for (const t of toks) {
+      if (t.callOpen >= 0 || !p.owners.has(t.name)) continue
+      if (t.next === '=' && toks[0] === t) continue // the assignment target itself
+      if (inRanges(t.idx, sanRanges)) {
+        p.cancelled = true
+        break
+      }
+      if (inRanges(t.idx, covered)) continue // only measured (len, hash), not shown
+      const d = destinationOf(ctx, t, true, true)
+      if (STRONG.has(d.kind)) {
+        p.confirmed = true
+        break
+      }
+      if (d.kind === 'pending' && d.owner) p.owners.add(d.owner)
+    }
+  }
+}
 
-// `pending` holds hits where the value was only built into a variable or a list
-// (name = f"...{v}", rows.append(f"...{v}")). They become final unless the
-// variable later goes through a sanitize call in the same function.
-function processStatement(stmt, lineNo, state, lang, hits, pending) {
+function processStatement(stmt, lineNo, S) {
+  const { lang, state } = S
   const { text, flag } = maskStrings(stmt, lang)
   const toks = tokenize(text)
   if (!toks.length) return
-  const covered = coveredRanges(text, toks)
+  const covered = coveredRanges(text, toks, false, S.helpers)
   const consumed = applyBindings(text, toks, covered, state, lang)
-  // a variable that goes through a sanitize call here no longer needs a pending hit
-  const sanRanges = coveredRanges(text, toks, true)
-  if (pending.length && sanRanges.length) {
-    for (const t of toks) {
-      if (t.callOpen >= 0 || !inRanges(t.idx, sanRanges)) continue
-      for (const p of pending) if (p.owner === t.name) p.cancelled = true
-    }
-  }
-  if (isNonRenderStatement(text, toks)) return
-  // a loop header such as Go's "for k, v := range x" is a binding, not an assignment
+  for (const r of conditionRanges(text, lang)) consumed.push(r)
+  const sanRanges = coveredRanges(text, toks, true, S.helpers)
   const asg = /^\s*(?:async\s+)?for\b/.test(text) ? null : parseAssignment(text)
+  const trimmed = text.trim()
+  const isReturn =
+    /^(?:return|yield)\b/.test(trimmed) ||
+    (lang === 'rust' && !asg && !/[;{},]$/.test(trimmed) && !/^[.}]/.test(trimmed) && !/^(?:let|for|if|while|match|else|use|fn|pub|impl|struct|enum|mod|const|static)\b/.test(trimmed))
+  const byOpen = new Map()
+  for (const t of toks) if (t.callOpen >= 0) byOpen.set(t.callOpen, t)
+  // a method definition such as "async confirmCall(args) {" is not a call
+  const first = toks[0]
+  const headerTok = (lang === 'js' || lang === 'tsx') && first.callOpen >= 0 && !NOT_A_FUNCTION.has(first.name) && /\{$/.test(trimmed) ? first : null
+  const ctx = { text, flag, byOpen, ui: S.ui, isReturn, asg, headerTok }
+  if (isNonRenderStatement(text, toks)) return
+  if (S.pending.length) resolvePending(S, toks, ctx, sanRanges, covered)
+
   const from = asg ? asg.rhsStart : 0
   const occs = taintedOccurrences(text, toks, covered, state, from).filter((t) => !inRanges(t.idx, consumed))
   if (!occs.length) {
     if (asg && !asg.augmented && !asg.subscript) for (const n of asg.names) state.set(n, false)
     return
   }
-  const { at, viaOutput } = findSink(text, flag, occs, toks)
-  if (at >= 0) {
-    const names = [...new Set(occs.map((t) => t.name))]
-    let offset = 0
-    for (let k = 0; k < at; k++) if (stmt.charCodeAt(k) === 10) offset++
-    const physical = stmt.split('\n')
-    const shown = physical.length === 1 ? stmt.trim() : offset === 0 ? stmt.replace(/\s+/g, ' ').trim() : physical[offset].trim()
-    const hit = { line: lineNo + offset, text: shown.length > 160 ? shown.slice(0, 157) + '...' : shown, names }
-    const owner = viaOutput ? null : asg && !asg.subscript ? asg.names[0] : containerOwner(toks, text, occs)
-    if (owner) pending.push({ hit, owner, cancelled: false })
-    else hits.push(hit)
+  const strTempl = /["'`]\s*%\s*[(\w]/.test(text) || /["'`]\s*\+(?!=)|\+\s*[A-Za-z]{0,2}["'`]/.test(text)
+  const results = occs.map((o) => ({ o, d: destinationOf(ctx, o, flag[o.idx] === 1 || strTempl, false) }))
+
+  const strong = results.filter((r) => STRONG.has(r.d.kind))
+  if (strong.length) {
+    const at = Math.min(...strong.map((r) => r.d.at))
+    S.hits.push(makeHit(stmt, lineNo, at, [...new Set(strong.map((r) => r.o.name))]))
     return // reported at the first sink; the value is not followed any further
   }
-  if (asg) {
-    for (const n of asg.names) state.set(n, true)
+  const pend = results.filter((r) => r.d.kind === 'pending')
+  if (pend.length) {
+    const at = Math.min(...pend.map((r) => r.d.at))
+    const owner = pend[0].d.owner
+    if (owner) S.pending.push({ hit: makeHit(stmt, lineNo, at, [...new Set(pend.map((r) => r.o.name))]), owners: new Set([owner]), confirmed: false, cancelled: false })
     return
   }
-  // list.append(tainted) and similar: the container now holds tainted data
-  const owner = containerOwner(toks, text, occs)
-  if (owner) state.set(owner, true)
+  let aliased = false
+  for (const r of results) {
+    if (r.d.kind !== 'alias') continue
+    aliased = true
+    if (r.d.names) for (const n of r.d.names) state.set(n, true)
+    if (r.d.owner) state.set(r.d.owner, true)
+  }
+  if (aliased) return
+  // nothing shown, nothing carried on: count what was left out
+  if (results.some((r) => r.d.kind === 'diag')) S.ignored.diagnostic++
+  else if (results.some((r) => r.d.kind === 'rule')) S.ignored.rules++
+  else if (results.some((r) => r.d.kind === 'unknown' && r.d.templ)) S.ignored.unshown++
 }
 
-// The list or buffer that a tainted value is added to: rows.append(x), b.WriteString(x).
-function containerOwner(toks, text, occs) {
-  for (const t of toks) {
-    if (t.callOpen >= 0 && t.afterDot && t.prevTok && CONTAINER_ADD.has(t.name)) {
-      const end = matchParen(text, t.callOpen)
-      if (occs.some((o) => o.idx > t.callOpen && o.idx < end)) return t.prevTok.name
-    }
-  }
-  return null
+function makeHit(stmt, lineNo, at, names) {
+  let offset = 0
+  for (let k = 0; k < at; k++) if (stmt.charCodeAt(k) === 10) offset++
+  const physical = stmt.split('\n')
+  const shown = physical.length === 1 ? stmt.trim() : offset === 0 ? stmt.replace(/\s+/g, ' ').trim() : physical[offset].trim()
+  return { line: lineNo + offset, text: shown.length > 160 ? shown.slice(0, 157) + '...' : shown, names }
 }
 
 // ---------- functions and scopes ----------
@@ -803,6 +1031,17 @@ function bracketDepth(text) {
   return d
 }
 
+// A statement that ends in an operator ("prompt:", "a +", "x =") or whose
+// next line starts with one ("? b", ".map(", "+ c") goes on in the next line.
+// Python continues through brackets only.
+function continues(maskedText, nextLine, lang) {
+  if (lang === 'python') return false
+  const tail = maskedText.trimEnd()
+  if (/^\s*(?:case\b|default\b|else\b)/.test(tail)) return false
+  if (/(?::|[+=?]|\|\||&&|\?\?|=>)$/.test(tail) && !/(?:::|\+\+|--)$/.test(tail)) return true
+  return /^\s*(?:[?:+]|\|\||&&|\?\?|\.(?!\.))/.test(nextLine) && !/^\s*\/\//.test(nextLine)
+}
+
 // One logical statement: the line plus continuation lines while a bracket or
 // a multi-line string is still open.
 function joinStatement(lines, i, lang) {
@@ -811,10 +1050,11 @@ function joinStatement(lines, i, lang) {
   let endIdx = i
   for (;;) {
     const m = maskStrings(text, lang)
-    if ((bracketDepth(m.text) <= 0 && !m.open) || endIdx - i >= MAX_JOIN || endIdx + 1 >= lines.length) break
+    if (endIdx - i >= MAX_JOIN || endIdx + 1 >= lines.length) break
     // a line that ends in "{" opens a block (a callback body): the next line is a new statement
     if (lang !== 'python' && !m.open && /\{\s*$/.test(m.text)) break
     const nextLine = lines[endIdx + 1]
+    if (bracketDepth(m.text) <= 0 && !m.open && !continues(m.text, nextLine, lang)) break
     if (nextLine.length > MAX_LINE || text.length + nextLine.length > MAX_STMT) break
     text += '\n' + nextLine
     endIdx++
@@ -822,8 +1062,12 @@ function joinStatement(lines, i, lang) {
   return { text, endIdx }
 }
 
-// Name of the function defined on this line, or null.
-function headerName(line, lines, i, lang) {
+const NOT_A_FUNCTION = new Set(['if', 'for', 'while', 'switch', 'catch', 'return', 'function', 'else', 'do', 'try', 'new', 'await', 'typeof', 'delete', 'super', 'void', 'throw'])
+
+// Name of the function defined on this line, or null. With `any` set, every
+// function counts; otherwise a JavaScript method only counts when its name
+// says it shows a confirmation (checking the others costs a statement join).
+function headerName(line, lines, i, lang, any = false) {
   let m
   if (lang === 'python') {
     m = /^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)/.exec(line)
@@ -846,7 +1090,7 @@ function headerName(line, lines, i, lang) {
   m = /^\s*([A-Za-z_$][\w$]*)\s*:\s*(?:async\s*)?(?:function\b|\()/.exec(line)
   if (m) return m[1]
   m = /^\s*(?:(?:export|default|public|private|protected|static|async|override|readonly)\s+)*([A-Za-z_$][\w$]*)\s*(?:<[^>(]*>)?\s*\(/.exec(line)
-  if (m && isConfirmFnName(m[1])) {
+  if (m && !NOT_A_FUNCTION.has(m[1]) && (any || isConfirmFnName(m[1]))) {
     // a method definition ends in "{"; a plain call ends in ";" or ")"
     const { text } = joinStatement(lines, i, lang)
     if (/\{\s*$/.test(text.replace(/\/\/.*$/, ''))) return m[1]
@@ -854,10 +1098,52 @@ function headerName(line, lines, i, lang) {
   return null
 }
 
+// Last line of the function that starts at h, by indentation, capped.
+function bodyEnd(lines, h, lang) {
+  const indent0 = indentOf(lines[h])
+  let i = h + 1
+  while (i < lines.length && i - h < MAX_SCOPE_LINES) {
+    const trimmed = lines[i].trim()
+    if (trimmed) {
+      const isComment = lang === 'python' ? trimmed.startsWith('#') : trimmed.startsWith('//')
+      if (!isComment && indentOf(lines[i]) <= indent0) break
+    }
+    i++
+  }
+  return i - 1
+}
+
+// Names of functions in this file whose body contains a sanitize call, or
+// passes a sanitize function as a callback (.map(sanitize_line)). The result
+// of calling such a helper is treated as sanitized.
+function collectSanitizingHelpers(lines, lang) {
+  const helpers = new Set()
+  let budget = 200000
+  for (let h = 0; h < lines.length && budget > 0; h++) {
+    if (lines[h].length > MAX_LINE) continue
+    const name = headerName(lines[h], lines, h, lang, true)
+    if (!name) continue
+    const end = bodyEnd(lines, h, lang)
+    for (let i = h; i <= end && budget > 0; i++, budget--) {
+      const l = lines[i]
+      if (l.length > MAX_LINE || !SANITIZER_NAME.test(l)) continue
+      const toks = tokenize(maskStrings(l, lang).text)
+      const hit = toks.some((t) => {
+        if (!isSanitizerName(t.name, t.chain)) return false
+        if (t.callOpen >= 0) return true
+        return /[(,]\s*$/.test(l.slice(0, t.idx)) && /^\s*[),]/.test(l.slice(t.end)) // passed as a callback
+      })
+      if (hit) {
+        helpers.add(name)
+        break
+      }
+    }
+  }
+  return helpers
+}
+
 // Walks one function body. Returns the index of the last line it covered.
-function scanScope(lines, h, lang, hits, budget) {
-  const state = new Map()
-  const pending = []
+function scanScope(lines, h, lang, S, budget) {
   const indent0 = indentOf(lines[h])
   let i = h
   let first = true
@@ -875,29 +1161,45 @@ function scanScope(lines, h, lang, hits, budget) {
     }
     const { text, endIdx } = joinStatement(lines, i, lang)
     budget.left--
-    if (text) processStatement(text, i + 1, state, lang, hits, pending)
+    if (text) processStatement(text, i + 1, S)
     i = endIdx + 1
   }
-  for (const p of pending) if (!p.cancelled) hits.push(p.hit)
+  for (const p of S.pending) {
+    if (p.confirmed && !p.cancelled) S.hits.push(p.hit)
+    else if (!p.cancelled) S.ignored.unshown++
+  }
   return i - 1
 }
 
-/** content, lang -> [{line, text, names}]. One entry per statement that shows
- * a tool-parameter value without a sanitize call, inside a function whose
- * name says it shows a confirmation or approval. */
-export function findParamSinks(content, lang) {
-  if (!LANGS.has(lang)) return []
+/** content, lang -> {hits: [{line, text, names}], ignored: {diagnostic, rules,
+ * unshown}}. A hit is a statement that shows a tool-parameter value without a
+ * sanitize call, inside a function whose name says it shows a confirmation
+ * or approval. `ignored` counts statements that carried a parameter but were
+ * left out on purpose (a log call, a list of permission rules, a built string
+ * that is never shown). */
+export function findParamSinksDetailed(content, lang) {
+  const ignored = { diagnostic: 0, rules: 0, unshown: 0 }
+  if (!LANGS.has(lang)) return { hits: [], ignored }
   const lines = content.split('\n')
   const hits = []
   const budget = { left: MAX_STATEMENTS }
+  let helpers = null
   let coveredUntil = -1
   for (let h = 0; h < lines.length && budget.left > 0; h++) {
     if (h <= coveredUntil) continue
     if (lines[h].length > MAX_LINE) continue
     const name = headerName(lines[h], lines, h, lang)
     if (!name || !isConfirmFnName(name)) continue
-    coveredUntil = scanScope(lines, h, lang, hits, budget)
+    if (!helpers) helpers = collectSanitizingHelpers(lines, lang)
+    const S = { lang, state: new Map(), pending: [], hits, ignored, helpers, ui: isUiFnName(name) }
+    coveredUntil = scanScope(lines, h, lang, S, budget)
   }
   const seen = new Set()
-  return hits.filter((r) => (seen.has(r.line) ? false : (seen.add(r.line), true))).sort((a, b) => a.line - b.line)
+  const unique = hits.filter((r) => (seen.has(r.line) ? false : (seen.add(r.line), true))).sort((a, b) => a.line - b.line)
+  return { hits: unique, ignored }
+}
+
+/** content, lang -> [{line, text, names}]. See findParamSinksDetailed. */
+export function findParamSinks(content, lang) {
+  return findParamSinksDetailed(content, lang).hits
 }
