@@ -340,7 +340,7 @@ Repair round (this pass): 3 of 3 re-checked cases now caught.
   Verified against the real pre-fix `crates/goose-cli/src/session/elicitation.rs`
   and its real sibling `output.rs` (`sanitize_terminal_line`, line 735).
 
-Precision fix (this pass, found by an independent re-check, not
+Precision fix (this pass, found by a re-check, not
 self-reported): the standalone rule only checked the sanitize pattern on
 the OUTPUT call's own line, not a few lines earlier. The real, current
 (post-fix) `aider/io.py` sanitizes `subject` two lines before
@@ -376,7 +376,7 @@ plain `ts`/`js`/`mjs`/`cjs` (added this pass -- `pickLanguage` previously
 returned `null` for plain TypeScript/JavaScript, so a non-JSX AI-coding-CLI
 written in plain TS was never scanned at all, even with `--ext ts`; the
 qwen-code benchmark case happened to be `.tsx`, which is why this gap went
-unnoticed until an independent review found it). The new `js` pattern uses
+unnoticed until a review found it). The new `js` pattern uses
 the same simple "stop at the first closing paren" capture as the
 python/go patterns, not the Rust balanced-paren extractor -- a nested call
 in plain JS/TS can still be missed the way the Rust case was before that
